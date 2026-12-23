@@ -1,0 +1,14 @@
+[Unit]
+Description=Запускать wazuh-tg-monitor каждые 5 минут
+
+[Timer]
+# Интервал 5 минут позволяет укладываться в SLA <= 15 минут
+# (даже с confirm_failures: 2 для обычных источников и немедленным алертом для критичных).
+# RandomizedDelaySec=30s распределяет нагрузку между серверами клиентов.
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

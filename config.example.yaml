@@ -1,0 +1,95 @@
+# Скопируйте в config.yaml на КАЖДОМ Wazuh-сервере и заполните под клиента.
+# Токен бота, chat_id и ID топиков Telegram хранятся в .env (одинаковы для всех серверов).
+
+client_name: "Client-Name"          # Название клиента в заголовке алертов
+timezone: "Asia/Almaty"             # Часовой пояс для вывода времени и дайджеста
+
+# Пороги мониторинга агентов
+log_silence_hours: 12               # Порог тишины для обычных агентов (в часах)
+critical_log_silence_minutes: 30    # Порог тишины для critical_agents (в минутах)
+confirm_failures: 2                 # Антифлаппинг: сколько проверок подряд до алерта (для critical всегда 1)
+mass_disconnect_percent: 50         # Если упало >=50% активных агентов (>=3 шт) — одно сводное сообщение
+detect_removed_agents: true         # Алерт, если агент удалён из Wazuh
+error_repeat_hours: 6               # Повтор одной и той же ошибки self-health/API не чаще раза в N часов
+
+# Критичные агенты (по ID или имени, без учёта регистра) — алерт сразу (1 проверка) + короткий порог тишины
+critical_agents: []
+#  - "AD01"
+#  - "waf"
+#  - "004"
+
+# Исключённые агенты (архивные/списанные, с указанием причины в комментарии)
+ignore_agents: []
+#  - "006"  # списан, согласовано с заказчиком
+
+# Индивидуальные пороги для отдельных агентов (опционально)
+agent_overrides: {}
+#  "db-prod-01":
+#    silence_minutes: 15
+#    confirm_failures: 1
+
+manager:
+  url: "https://localhost:55000"    # Локальный Wazuh Manager API
+  user: "wazuh-wui"
+  password: "CHANGE_ME"
+  verify_ssl: false
+  timeout: 20
+  retries: 3
+
+indexer:
+  url: "https://localhost:9200"     # Локальный Wazuh Indexer (OpenSearch) API
+  user: "admin"
+  password: "CHANGE_ME"
+  verify_ssl: false
+  index_pattern: "wazuh-archives-*" # или "wazuh-alerts-*" (archives точнее, если включён logall_json)
+  lookback_days: 3
+  timeout: 60
+  retries: 3
+  # Опционально: аутентификация по клиентскому сертификату вместо user/password
+  # client_cert: "/etc/wazuh-indexer/certs/admin.pem"
+  # client_key: "/etc/wazuh-indexer/certs/admin-key.pem"
+
+# Безагентные syslog-источники (FortiGate, Cisco, WAF, KES и т.д.)
+syslog_sources: []
+#  - name: "FortiGate Primary"
+#    filter:
+#      term:
+#        location: "10.0.0.1"        # любой валидный OpenSearch filter (term / terms / match_phrase / wildcard)
+#    silence_minutes: 15
+#    critical: true
+#    confirm_failures: 1
+#
+#  - name: "Cisco Switches"
+#    filter:
+#      prefix:
+#        decoder.name: "cisco"
+#    silence_minutes: 120
+#    critical: false
+#    confirm_failures: 2
+
+# Проверки здоровья самого SIEM-сервера
+self_health:
+  enabled: true
+  disk_paths:
+    - "/"
+  disk_warn_percent: 85
+  disk_crit_percent: 92
+  check_opensearch_cluster: true
+  alert_on_yellow: true
+  services:
+    - "wazuh-manager"
+    - "wazuh-indexer"
+    - "filebeat"
+
+# Ежедневная сводка состояния (гарантия, что сам монитор жив)
+digest:
+  enabled: true
+  hour: 9                           # Отправка раз в сутки после 09:00 по timezone
+
+# Опциональное переопределение топиков Telegram (обычно задаются глобально в .env)
+# telegram:
+#   topics:
+#     agents: 2
+#     syslog: 3
+#     health: 4
+#     digest: 5

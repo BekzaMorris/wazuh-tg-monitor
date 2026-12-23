@@ -1,0 +1,16 @@
+[Unit]
+Description=Wazuh Telegram Monitor v2 - проверка агентов, syslog и здоровья SIEM
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/wazuh-tg-monitor
+EnvironmentFile=/opt/wazuh-tg-monitor/.env
+ExecStart=/opt/wazuh-tg-monitor/venv/bin/python -m app.main
+User=wazuh-monitor
+Group=wazuh-monitor
+TimeoutStartSec=180
+MemoryMax=512M
+StandardOutput=journal
+StandardError=journal
