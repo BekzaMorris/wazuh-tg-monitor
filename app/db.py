@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS agent_state (
     alerted_down    INTEGER NOT NULL DEFAULT 0,
     alerted_silent  INTEGER NOT NULL DEFAULT 0,
     first_seen_at   TEXT,
+    agent_groups    TEXT,
     updated_at      TEXT NOT NULL,
     PRIMARY KEY (client_name, agent_id)
 );
@@ -70,6 +71,7 @@ AGENT_V2_COLUMNS = {
     "alerted_down": "INTEGER NOT NULL DEFAULT 0",
     "alerted_silent": "INTEGER NOT NULL DEFAULT 0",
     "first_seen_at": "TEXT",
+    "agent_groups": "TEXT",
 }
 
 
@@ -102,12 +104,13 @@ class StateDB:
 
     def _migrate_v1_agent_state(self, conn: sqlite3.Connection) -> None:
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(agent_state)").fetchall()}
+        was_v1 = "alerted_down" not in cols
         migrated = False
         for col, ddl in AGENT_V2_COLUMNS.items():
             if col not in cols:
                 conn.execute(f"ALTER TABLE agent_state ADD COLUMN {col} {ddl}")
                 migrated = True
-        if migrated:
+        if migrated and was_v1:
             # Для записей из v1: если агент уже был disconnected/silent — считаем, что по нему уже алертили,
             # чтобы после апгрейда на v2 не вывалилась пачка повторных алертов по старым мёртвым агентам.
             conn.execute(
@@ -120,6 +123,8 @@ class StateDB:
                 "UPDATE agent_state SET first_seen_at = updated_at WHERE first_seen_at IS NULL"
             )
             logger.info("Выполнена автоматическая миграция state.db с v1 на v2")
+        elif migrated:
+            logger.info("Выполнено обновление схемы state.db (добавлены новые колонки)")
 
     # ---------- agent_state ----------
 
@@ -152,6 +157,7 @@ class StateDB:
         alerted_down: bool = False,
         alerted_silent: bool = False,
         first_seen_at: Optional[str] = None,
+        agent_groups: Optional[str] = None,
     ) -> None:
         now = _now_iso()
         with self._conn() as conn:
@@ -161,9 +167,9 @@ class StateDB:
                     client_name, agent_id, agent_name, agent_ip,
                     conn_status, log_state, last_event_ts,
                     fail_streak, silent_streak, alerted_down, alerted_silent,
-                    first_seen_at, updated_at
+                    first_seen_at, agent_groups, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(client_name, agent_id) DO UPDATE SET
                     agent_name=excluded.agent_name,
                     agent_ip=excluded.agent_ip,
@@ -175,6 +181,7 @@ class StateDB:
                     alerted_down=excluded.alerted_down,
                     alerted_silent=excluded.alerted_silent,
                     first_seen_at=COALESCE(agent_state.first_seen_at, excluded.first_seen_at),
+                    agent_groups=COALESCE(excluded.agent_groups, agent_state.agent_groups),
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -190,6 +197,7 @@ class StateDB:
                     1 if alerted_down else 0,
                     1 if alerted_silent else 0,
                     first_seen_at or now,
+                    agent_groups,
                     now,
                 ),
             )

@@ -104,12 +104,18 @@ def main(argv=None) -> int:
             dry_run=args.dry_run,
             force_digest=args.force_digest,
         )
+        filter_info = ""
+        if cfg.include_agents or cfg.include_groups:
+            filter_info = (
+                f", whitelist(agents={len(cfg.include_agents)}, groups={len(cfg.include_groups)})"
+            )
         logger.info(
-            "Проверка клиента '%s' (порог тишины: %s ч, крит.: %d мин, syslog: %d, dry_run=%s)",
+            "Проверка клиента '%s' (порог тишины: %s ч, крит.: %d мин, syslog: %d%s, dry_run=%s)",
             cfg.client_name,
             cfg.log_silence_hours,
             cfg.critical_log_silence_minutes,
             len(cfg.syslog_sources),
+            filter_info,
             args.dry_run,
         )
         monitor.run_once()

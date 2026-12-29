@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import AppConfig, SyslogSourceConfig
@@ -25,6 +26,23 @@ from .telegram_notifier import TelegramNotifier, esc
 from .wazuh_client import WazuhIndexerClient, WazuhManagerClient
 
 logger = logging.getLogger(__name__)
+
+
+def normalize_agent_groups(raw_groups: Any) -> List[str]:
+    """Приводит поле group агента Wazuh (list/str/None) к списку имён групп в нижнем регистре."""
+    if not raw_groups:
+        return []
+    if isinstance(raw_groups, str):
+        return [g.strip().lower() for g in raw_groups.split(",") if g.strip()]
+    if isinstance(raw_groups, (list, tuple, set)):
+        return [str(g).strip().lower() for g in raw_groups if str(g).strip()]
+    s = str(raw_groups).strip().lower()
+    return [s] if s else []
+
+
+def _matches_any(value: str, patterns: List[str]) -> bool:
+    val = value.lower()
+    return any(fnmatchcase(val, pat.lower()) for pat in patterns)
 
 
 def parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
@@ -91,27 +109,65 @@ class Monitor:
         rem = mins % 60
         return f"{hours} ч" if rem == 0 else f"{hours} ч {rem} мин"
 
-    # ---------- Приоритеты и исключения агентов ----------
+    # ---------- Приоритеты и фильтрация агентов (whitelist / blacklist / группы) ----------
 
-    def _is_ignored(self, agent_id: str, agent_name: str) -> bool:
-        return (
-            agent_id.lower() in self.cfg.ignore_agents
-            or agent_name.lower() in self.cfg.ignore_agents
-        )
+    def _has_whitelist(self) -> bool:
+        return bool(self.cfg.include_agents or self.cfg.include_groups)
+
+    def _is_ignored(
+        self,
+        agent_id: str,
+        agent_name: str,
+        agent_groups: Optional[List[str]] = None,
+    ) -> bool:
+        groups = agent_groups or []
+
+        # 1. Исключения (ignore_agents / ignore_groups) всегда имеют наивысший приоритет
+        if self.cfg.ignore_agents and (
+            _matches_any(agent_id, self.cfg.ignore_agents)
+            or _matches_any(agent_name, self.cfg.ignore_agents)
+        ):
+            return True
+        if self.cfg.ignore_groups and any(
+            _matches_any(g, self.cfg.ignore_groups) for g in groups
+        ):
+            return True
+
+        # 2. Если задан белый список (include_agents и/или include_groups),
+        #    пропускаем агента, если он не попал ни в один из них (логика ИЛИ между include_*).
+        if self._has_whitelist():
+            in_agents = bool(self.cfg.include_agents) and (
+                _matches_any(agent_id, self.cfg.include_agents)
+                or _matches_any(agent_name, self.cfg.include_agents)
+            )
+            in_groups = bool(self.cfg.include_groups) and any(
+                _matches_any(g, self.cfg.include_groups) for g in groups
+            )
+            if not (in_agents or in_groups):
+                return True
+
+        return False
 
     def _is_critical_agent(self, agent_id: str, agent_name: str) -> bool:
-        return (
-            agent_id.lower() in self.cfg.critical_agents
-            or agent_name.lower() in self.cfg.critical_agents
+        return _matches_any(agent_id, self.cfg.critical_agents) or _matches_any(
+            agent_name, self.cfg.critical_agents
         )
 
     def _agent_thresholds(self, agent_id: str, agent_name: str) -> Tuple[float, int, bool]:
         """Возвращает (silence_seconds, confirm_failures, is_critical)."""
         is_crit = self._is_critical_agent(agent_id, agent_name)
+        aid_l = agent_id.lower()
+        name_l = agent_name.lower()
         override = (
-            self.cfg.agent_overrides.get(agent_id.lower())
-            or self.cfg.agent_overrides.get(agent_name.lower())
+            self.cfg.agent_overrides.get(aid_l)
+            or self.cfg.agent_overrides.get(name_l)
         )
+        if override is None and self.cfg.agent_overrides:
+            for pat, ov in self.cfg.agent_overrides.items():
+                pat_l = pat.lower()
+                if fnmatchcase(aid_l, pat_l) or fnmatchcase(name_l, pat_l):
+                    override = ov
+                    break
 
         if override and override.silence_minutes is not None:
             silence_sec = float(override.silence_minutes) * 60.0
@@ -154,10 +210,14 @@ class Monitor:
 
             if mgr_ok and agents is not None:
                 active_ids = [
-                    a["id"]
+                    str(a["id"])
                     for a in agents
                     if a.get("status") == "active"
-                    and not self._is_ignored(a["id"], a.get("name", a["id"]))
+                    and not self._is_ignored(
+                        str(a["id"]),
+                        str(a.get("name", a["id"])),
+                        normalize_agent_groups(a.get("group")),
+                    )
                 ]
                 last_events, indexer_ok = self._fetch_agent_events_safe(active_ids, now)
                 agent_summary = self._process_agents(agents, last_events, indexer_ok, now)
@@ -375,6 +435,7 @@ class Monitor:
         # Подготовка обновлений БД (будут зафиксированы после статуса доставки Telegram)
         pending_updates: Dict[str, Dict[str, Any]] = {}
         current_ids = set()
+        excluded_api_ids = set()
 
         active_count = 0
         disconnected_list: List[str] = []
@@ -385,12 +446,15 @@ class Monitor:
             agent_id = str(agent["id"])
             agent_name = str(agent.get("name", agent_id))
             agent_ip = str(agent.get("ip", "?"))
+            agent_groups = normalize_agent_groups(agent.get("group"))
+            groups_csv = ",".join(agent_groups)
             conn_status = str(agent.get("status", "unknown"))
             last_keep_alive = agent.get("lastKeepAlive")
             date_add_dt = parse_iso_dt(agent.get("dateAdd"))
 
-            if self._is_ignored(agent_id, agent_name):
+            if self._is_ignored(agent_id, agent_name, agent_groups):
                 ignored_count += 1
+                excluded_api_ids.add(agent_id)
                 continue
 
             current_ids.add(agent_id)
@@ -438,6 +502,7 @@ class Monitor:
                     "alerted_down": conn_status != "active",
                     "alerted_silent": log_state == "silent",
                     "first_seen_at": (date_add_dt or now).isoformat(),
+                    "agent_groups": groups_csv,
                 }
                 continue
 
@@ -454,6 +519,7 @@ class Monitor:
                     "alerted_down": False,
                     "alerted_silent": False,
                     "first_seen_at": (date_add_dt or now).isoformat(),
+                    "agent_groups": groups_csv,
                 }
                 continue
 
@@ -493,6 +559,7 @@ class Monitor:
                     "alerted_down": prev_alerted_down,
                     "alerted_silent": False,
                     "first_seen_at": prev["first_seen_at"],
+                    "agent_groups": groups_csv,
                 }
                 continue
 
@@ -547,20 +614,28 @@ class Monitor:
                 "alerted_down": prev_alerted_down,
                 "alerted_silent": prev_alerted_silent,
                 "first_seen_at": prev["first_seen_at"],
+                "agent_groups": groups_csv,
             }
 
-        # --- Детект удалённых агентов ---
-        if not is_first_run and self.cfg.detect_removed_agents:
-            for old_id, old_row in prev_map.items():
-                if old_id not in current_ids and not self._is_ignored(old_id, old_row["agent_name"]):
-                    removed_agents.append(
-                        {
-                            "id": old_id,
-                            "name": old_row["agent_name"],
-                            "ip": old_row.get("agent_ip", "?"),
-                            "prev_status": old_row["conn_status"],
-                        }
-                    )
+        # --- Детект удалённых агентов и очистка исключённых из state.db ---
+        stale_excluded_ids: List[str] = []
+        for old_id, old_row in prev_map.items():
+            if old_id in current_ids:
+                continue
+            old_groups = normalize_agent_groups(old_row.get("agent_groups"))
+            if old_id in excluded_api_ids or self._is_ignored(
+                old_id, old_row["agent_name"], old_groups
+            ):
+                stale_excluded_ids.append(old_id)
+            elif not is_first_run and self.cfg.detect_removed_agents:
+                removed_agents.append(
+                    {
+                        "id": old_id,
+                        "name": old_row["agent_name"],
+                        "ip": old_row.get("agent_ip", "?"),
+                        "prev_status": old_row["conn_status"],
+                    }
+                )
 
         if is_first_run:
             logger.info(
@@ -578,7 +653,18 @@ class Monitor:
             prev_active_count = sum(
                 1
                 for aid, r in prev_map.items()
-                if r["conn_status"] == "active" and not self._is_ignored(aid, r["agent_name"])
+                if r["conn_status"] == "active"
+                and (
+                    aid in current_ids
+                    or (
+                        aid not in excluded_api_ids
+                        and not self._is_ignored(
+                            aid,
+                            r["agent_name"],
+                            normalize_agent_groups(r.get("agent_groups")),
+                        )
+                    )
+                )
             )
 
             if newly_down:
@@ -612,6 +698,8 @@ class Monitor:
                         self.db.delete_agent(self.client_name, item["id"])
 
             if not self.dry_run:
+                for old_id in stale_excluded_ids:
+                    self.db.delete_agent(self.client_name, old_id)
                 for aid, st in pending_updates.items():
                     self.db.upsert_state(client_name=self.client_name, agent_id=aid, **st)
                 if not initialized:
@@ -929,9 +1017,14 @@ class Monitor:
 
         if agent_summary is not None:
             a_icon = "✅" if (not agent_summary["disconnected"] and not agent_summary["silent"]) else "⚠️"
+            skip_label = "вне фильтра" if self._has_whitelist() else "игнор"
             lines.append(
                 f"{a_icon} <b>Агенты:</b> {agent_summary['active']}/{agent_summary['total']} active"
-                + (f" (игнор: {agent_summary['ignored']})" if agent_summary["ignored"] else "")
+                + (
+                    f" ({skip_label}: {agent_summary['ignored']})"
+                    if agent_summary["ignored"]
+                    else ""
+                )
             )
             if agent_summary["disconnected"]:
                 sample = ", ".join(esc(x) for x in agent_summary["disconnected"][:8])

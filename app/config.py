@@ -96,6 +96,9 @@ class AppConfig:
     digest: DigestConfig
     telegram: TelegramConfig
     db_path: str = "data/state.db"
+    include_agents: List[str] = field(default_factory=list)
+    include_groups: List[str] = field(default_factory=list)
+    ignore_groups: List[str] = field(default_factory=list)
 
     # Совместимость с v1-атрибутами
     @property
@@ -263,8 +266,12 @@ def load_config(path: Optional[str] = None) -> AppConfig:
         mass_disconnect_percent=int(raw.get("mass_disconnect_percent", 50)),
         detect_removed_agents=bool(raw.get("detect_removed_agents", True)),
         error_repeat_hours=float(raw.get("error_repeat_hours", 6.0)),
-        critical_agents=[str(x).strip().lower() for x in (raw.get("critical_agents") or [])],
-        ignore_agents=[str(x).strip().lower() for x in (raw.get("ignore_agents") or [])],
+        critical_agents=[
+            str(x).strip().lower() for x in (raw.get("critical_agents") or []) if str(x).strip()
+        ],
+        ignore_agents=[
+            str(x).strip().lower() for x in (raw.get("ignore_agents") or []) if str(x).strip()
+        ],
         agent_overrides=overrides,
         manager=manager,
         indexer=indexer,
@@ -273,4 +280,13 @@ def load_config(path: Optional[str] = None) -> AppConfig:
         digest=digest,
         telegram=telegram,
         db_path=os.environ.get("DB_PATH", "data/state.db"),
+        include_agents=[
+            str(x).strip().lower() for x in (raw.get("include_agents") or []) if str(x).strip()
+        ],
+        include_groups=[
+            str(x).strip().lower() for x in (raw.get("include_groups") or []) if str(x).strip()
+        ],
+        ignore_groups=[
+            str(x).strip().lower() for x in (raw.get("ignore_groups") or []) if str(x).strip()
+        ],
     )

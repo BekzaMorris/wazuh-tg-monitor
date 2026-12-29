@@ -433,6 +433,204 @@ indexer:
         for ch in chunks:
             self.assertLessEqual(len(ch), 1000)
 
+    def test_whitelist_include_agents_with_wildcards_and_ephemeral_churn(self):
+        """Динамические агенты со сменой ID/IP не флудят при включённом include_agents."""
+        db = StateDB(self.db_path)
+        cfg = make_config(
+            self.db_path,
+            confirm_failures=1,
+            include_agents=["AD01", "srv-*"],
+            ignore_agents=[],
+        )
+        notifier = FakeNotifier()
+        now = datetime.now(timezone.utc)
+
+        # Прогон 1 (seed): 2 нормальных + 2 динамических
+        agents_run1 = [
+            {"id": "001", "name": "AD01", "ip": "10.0.0.1", "status": "active", "group": ["default"]},
+            {"id": "002", "name": "srv-db-01", "ip": "10.0.0.2", "status": "active", "group": ["default"]},
+            {"id": "101", "name": "laptop-1", "ip": "10.1.0.5", "status": "active", "group": ["default"]},
+            {"id": "102", "name": "vdi-temp-9", "ip": "10.1.0.6", "status": "disconnected", "group": ["default"]},
+        ]
+        Monitor(
+            cfg,
+            db,
+            notifier,
+            FakeManager(agents_run1),
+            FakeIndexer({"001": now, "002": now, "101": now}),
+        ).run_once()
+        self.assertEqual(notifier.sent, [])
+        self.assertEqual(db.known_agent_ids(cfg.client_name), {"001", "002"})
+
+        # Прогон 2: laptop-1 сменил ID (101 удалён, появился 155), vdi-temp-9 упал, появился новый 156 disconnected
+        # Никаких алертов быть не должно!
+        agents_run2 = [
+            {"id": "001", "name": "AD01", "ip": "10.0.0.1", "status": "active", "group": ["default"]},
+            {"id": "002", "name": "srv-db-01", "ip": "10.0.0.2", "status": "active", "group": ["default"]},
+            {"id": "155", "name": "laptop-1", "ip": "10.1.0.99", "status": "disconnected", "group": ["default"]},
+            {"id": "156", "name": "random-pc", "ip": "10.1.0.100", "status": "disconnected", "group": ["default"]},
+        ]
+        Monitor(
+            cfg,
+            db,
+            notifier,
+            FakeManager(agents_run2),
+            FakeIndexer({"001": now, "002": now}),
+        ).run_once()
+        self.assertEqual(notifier.sent, [])
+
+        # Прогон 3: упал нормальный srv-db-01 -> алерт приходит ТОЛЬКО по нему
+        agents_run3 = [
+            {"id": "001", "name": "AD01", "ip": "10.0.0.1", "status": "active", "group": ["default"]},
+            {"id": "002", "name": "srv-db-01", "ip": "10.0.0.2", "status": "disconnected", "group": ["default"]},
+            {"id": "155", "name": "laptop-1", "ip": "10.1.0.99", "status": "disconnected", "group": ["default"]},
+        ]
+        Monitor(
+            cfg,
+            db,
+            notifier,
+            FakeManager(agents_run3),
+            FakeIndexer({"001": now}),
+        ).run_once()
+        self.assertEqual(len(notifier.sent), 1)
+        self.assertIn("srv-db-01", notifier.sent[0][1])
+        self.assertNotIn("laptop-1", notifier.sent[0][1])
+
+    def test_whitelist_include_groups_and_ignore_precedence_and_mass_disconnect(self):
+        """include_groups + include_agents (ИЛИ), ignore_* имеет приоритет выше, mass_disconnect только по целевым."""
+        db = StateDB(self.db_path)
+        cfg = make_config(
+            self.db_path,
+            confirm_failures=1,
+            mass_disconnect_percent=50,
+            include_groups=["servers"],
+            include_agents=["standalone-01"],
+            ignore_agents=["srv-test-*"],
+            ignore_groups=["quarantine"],
+            digest=DigestConfig(enabled=True, hour=0),
+        )
+        notifier = FakeNotifier()
+        now = datetime.now(timezone.utc)
+
+        agents_ok = [
+            {"id": "001", "name": "srv-1", "ip": "10.0.0.1", "status": "active", "group": ["default", "servers"]},
+            {"id": "002", "name": "srv-2", "ip": "10.0.0.2", "status": "active", "group": ["servers"]},
+            {"id": "003", "name": "srv-3", "ip": "10.0.0.3", "status": "active", "group": ["servers"]},
+            {"id": "004", "name": "standalone-01", "ip": "10.0.0.4", "status": "active", "group": ["default"]},
+            # Должны быть исключены:
+            {"id": "005", "name": "srv-test-01", "ip": "10.0.0.5", "status": "active", "group": ["servers"]},
+            {"id": "006", "name": "srv-q", "ip": "10.0.0.6", "status": "active", "group": ["servers", "quarantine"]},
+            {"id": "007", "name": "dynamic-pc-1", "ip": "10.0.0.7", "status": "active", "group": ["default"]},
+            {"id": "008", "name": "dynamic-pc-2", "ip": "10.0.0.8", "status": "disconnected", "group": ["default"]},
+        ]
+        idx_ok = FakeIndexer({a["id"]: now for a in agents_ok})
+        Monitor(cfg, db, notifier, FakeManager(agents_ok), idx_ok).run_once()
+
+        # В БД только 4 целевых агента, а дайджест показывает 4/4 active (вне фильтра: 4)
+        self.assertEqual(db.known_agent_ids(cfg.client_name), {"001", "002", "003", "004"})
+        self.assertEqual(len(notifier.sent), 1)
+        self.assertEqual(notifier.sent[0][0], "digest")
+        self.assertIn("4/4 active (вне фильтра: 4)", notifier.sent[0][1])
+
+        # Падают 3 из 4 целевых + падают все нецелевые -> массовое падение (3 из 4), без нецелевых
+        notifier.sent.clear()
+        agents_down = [
+            {"id": "001", "name": "srv-1", "ip": "10.0.0.1", "status": "disconnected", "group": ["default", "servers"]},
+            {"id": "002", "name": "srv-2", "ip": "10.0.0.2", "status": "disconnected", "group": ["servers"]},
+            {"id": "003", "name": "srv-3", "ip": "10.0.0.3", "status": "disconnected", "group": ["servers"]},
+            {"id": "004", "name": "standalone-01", "ip": "10.0.0.4", "status": "active", "group": ["default"]},
+            {"id": "005", "name": "srv-test-01", "ip": "10.0.0.5", "status": "disconnected", "group": ["servers"]},
+            {"id": "006", "name": "srv-q", "ip": "10.0.0.6", "status": "disconnected", "group": ["servers", "quarantine"]},
+            {"id": "007", "name": "dynamic-pc-1", "ip": "10.0.0.7", "status": "disconnected", "group": ["default"]},
+        ]
+        Monitor(cfg, db, notifier, FakeManager(agents_down), FakeIndexer({"004": now})).run_once()
+        self.assertEqual(len(notifier.sent), 1)
+        self.assertIn("Массовое отключение агентов (3 из 4)", notifier.sent[0][1])
+        self.assertNotIn("srv-test-01", notifier.sent[0][1])
+        self.assertNotIn("srv-q", notifier.sent[0][1])
+        self.assertNotIn("dynamic-pc-1", notifier.sent[0][1])
+
+    def test_enabling_whitelist_on_existing_db_no_false_removed_alerts(self):
+        """Включение whitelist на уже работающем сервере не шлёт ложных алертов об удалении."""
+        db = StateDB(self.db_path)
+        now = datetime.now(timezone.utc)
+
+        # Сначала работали БЕЗ whitelist: в БД попали и нормальный сервер, и динамические хосты
+        cfg_all = make_config(self.db_path, confirm_failures=1, ignore_agents=[])
+        agents_initial = [
+            {"id": "001", "name": "srv-prod-1", "ip": "10.0.0.1", "status": "active", "group": ["servers"]},
+            {"id": "002", "name": "srv-prod-2", "ip": "10.0.0.2", "status": "active", "group": ["servers"]},
+            {"id": "050", "name": "laptop-a", "ip": "10.0.1.50", "status": "active", "group": ["default"]},
+            {"id": "051", "name": "laptop-b", "ip": "10.0.1.51", "status": "disconnected", "group": ["default"]},
+        ]
+        Monitor(
+            cfg_all,
+            db,
+            FakeNotifier(),
+            FakeManager(agents_initial),
+            FakeIndexer({"001": now, "002": now, "050": now}),
+        ).run_once()
+        self.assertEqual(db.known_agent_ids(cfg_all.client_name), {"001", "002", "050", "051"})
+
+        # Теперь включили include_groups: ["servers"], при этом laptop-b ещё и исчез из Wazuh,
+        # а srv-prod-2 действительно удалили из Wazuh
+        cfg_wl = make_config(
+            self.db_path,
+            confirm_failures=1,
+            include_groups=["servers"],
+            ignore_agents=[],
+        )
+        notifier = FakeNotifier()
+        agents_after = [
+            {"id": "001", "name": "srv-prod-1", "ip": "10.0.0.1", "status": "active", "group": ["servers"]},
+            {"id": "050", "name": "laptop-a", "ip": "10.0.1.50", "status": "disconnected", "group": ["default"]},
+        ]
+        Monitor(
+            cfg_wl,
+            db,
+            notifier,
+            FakeManager(agents_after),
+            FakeIndexer({"001": now}),
+        ).run_once()
+
+        # Алерт об удалении должен прийти ТОЛЬКО по srv-prod-2, а laptop-a и laptop-b тихо вычищены из БД
+        self.assertEqual(len(notifier.sent), 1)
+        self.assertIn("Агенты удалены из Wazuh (1)", notifier.sent[0][1])
+        self.assertIn("srv-prod-2", notifier.sent[0][1])
+        self.assertNotIn("laptop-a", notifier.sent[0][1])
+        self.assertNotIn("laptop-b", notifier.sent[0][1])
+        self.assertEqual(db.known_agent_ids(cfg_wl.client_name), {"001"})
+
+    def test_load_config_parses_whitelist_and_groups(self):
+        cfg_file = os.path.join(self.tmpdir.name, "wl.yaml")
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            f.write(
+                """
+client_name: "WhitelistClient"
+include_agents:
+  - "AD01"
+  - "srv-*"
+include_groups:
+  - "Servers"
+ignore_groups:
+  - "Workstations"
+manager:
+  url: "https://localhost:55000"
+  user: "wazuh-wui"
+  password: "secret"
+indexer:
+  url: "https://localhost:9200"
+  user: "admin"
+  password: "secret"
+"""
+            )
+        env = {"TELEGRAM_BOT_TOKEN": "123:XYZ", "TELEGRAM_CHAT_ID": "-100999"}
+        with patch.dict(os.environ, env, clear=False):
+            cfg = load_config(cfg_file)
+        self.assertEqual(cfg.include_agents, ["ad01", "srv-*"])
+        self.assertEqual(cfg.include_groups, ["servers"])
+        self.assertEqual(cfg.ignore_groups, ["workstations"])
+
 
 if __name__ == "__main__":
     unittest.main()
