@@ -99,7 +99,13 @@ sudo -u wazuh-monitor bash -c 'cd /opt/wazuh-tg-monitor && set -a && source .env
 systemctl status wazuh-tg-monitor.timer
 journalctl -u wazuh-tg-monitor -n 40 --no-pager
 ```
-
+### CLI-команды
+```bash
+sudo ./fix_opensearch_yellow.sh \
+  --cert /etc/wazuh-indexer/certs/admin.pem \
+  --key /etc/wazuh-indexer/certs/admin-key.pem \
+  --cacert /etc/wazuh-indexer/certs/root-ca.pem
+```
 ## Лицензия
 
 [MIT](LICENSE)
